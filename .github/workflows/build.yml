@@ -1,0 +1,91 @@
+name: Build Android app
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'data.json'
+      - 'items-*.json'
+      - 'README.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the project files (works however the folders were uploaded)
+        run: |
+          if [ ! -f settings.gradle ]; then
+            s=$(find . -name settings.gradle -not -path './.git/*' | head -1)
+            [ -n "$s" ] && cp -rn "$(dirname "$s")"/. .
+          fi
+          if [ ! -f app/build.gradle ]; then
+            b=$(find . -path '*/app/build.gradle' -not -path './app/*' -not -path './.git/*' | head -1)
+            [ -n "$b" ] && mkdir -p app && cp -rn "$(dirname "$b")"/. app/
+          fi
+          if [ ! -f data.json ]; then
+            d=$(find . -name data.json -not -path './.git/*' -not -path './app/*' | head -1)
+            [ -n "$d" ] && cp -n "$(dirname "$d")"/data.json "$(dirname "$d")"/items-*.json . 2>/dev/null || true
+          fi
+          ls -la . app
+          test -f settings.gradle && test -f app/build.gradle && test -f data.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Signing key (created once, then reused so updates install over the old app)
+        run: |
+          if [ -f app/navigator.keystore ]; then echo "Using existing key"
+          elif [ -f app/navigator.keystore.b64 ]; then base64 -d app/navigator.keystore.b64 > app/navigator.keystore
+          else
+            mkdir -p app
+            keytool -genkeypair -keystore app/navigator.keystore -storepass greendeal -keypass greendeal \
+              -alias navigator -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Green Deal Navigator"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f app/navigator.keystore
+            git commit -m "Add app signing key"
+            git push
+          fi
+
+      - name: Bundle the latest data as the offline copy
+        run: |
+          mkdir -p app/src/main/assets/www
+          node -e '
+          const f=require("fs");const j=JSON.parse(f.readFileSync("data.json"));
+          for(const p of j.parts||[])j.items=(j.items||[]).concat(JSON.parse(f.readFileSync(p)));
+          delete j.parts;f.writeFileSync("app/src/main/assets/www/data.json",JSON.stringify(j));
+          console.log("items:",j.items.length)'
+
+      - name: Build signed APK
+        run: gradle --no-daemon assembleRelease
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk GreenDealNavigator.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GreenDealNavigator
+          path: GreenDealNavigator.apk
+
+      - name: Publish as the "latest" release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Green Deal Navigator (latest build)
+          body: |
+            Download **GreenDealNavigator.apk** below on your Android phone and open it to install.
+            The app downloads new data every time it opens, so you only need to reinstall when the app itself changes.
+          files: GreenDealNavigator.apk
+          make_latest: true
